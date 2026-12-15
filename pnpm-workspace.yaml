@@ -1,20 +1,20 @@
 catalog:
-  '@biomejs/biome': 2.6.10
-  '@changesets/cli': 3.1.0
+  '@biomejs/biome': 2.6.11
+  '@changesets/cli': 3.2.0
   '@rollup/plugin-json': 6.2.0
-  '@types/node': 26.6.11
-  bunchee: 7.1.0
+  '@types/node': 26.6.12
+  bunchee: 7.1.1
   es-module-lexer: 3.0.5
   is-tree-shakable: 0.6.0
-  knip: 6.53.0
-  lefthook: 2.3.1
-  rolldown: 1.4.0
-  rollup: 4.70.0
+  knip: 6.56.0
+  lefthook: 2.3.2
+  rolldown: 1.5.0
+  rollup: 4.71.0
   # bunchee emits declarations through the TypeScript 6 JavaScript API, which TypeScript 7
   # dropped; it looks for this shim by name. Remove it once bunchee builds .d.ts on TS 7 alone.
   typescript: 7.0.2
   '@typescript/typescript6': 6.0.2
-  vite: 8.4.1
+  vite: 8.4.2
   vitest: 5.1.2
 catalogMode: strict
 cleanupUnusedCatalogs: true
