@@ -496,7 +496,7 @@ describe("Rollup build", () => {
 			onwarn: (warning) => {
 				warnings.push(warning);
 			},
-			plugins: [skypackCdn({ ...options, fetchImpl: offline })],
+			plugins: [skypackCdn({ ...options, fetchImpl: offline, onNetworkFailure: "external" })],
 		});
 		await bundle.close();
 
@@ -764,6 +764,7 @@ describe("Rollup build", () => {
 					fetchImpl: async () => {
 						throw new Error("ECONNREFUSED");
 					},
+					onNetworkFailure: "external",
 					priority: ["skypack", (key) => `https://mirror.test/${key}`],
 				}),
 			],
@@ -784,6 +785,43 @@ describe("Rollup build", () => {
 		expect(warnings).toHaveLength(1);
 		expect(warnings[0]?.log.code).toBe("PLUGIN_WARNING");
 		expect(warnings[0]?.log.message).toContain("Could not resolve dependency offline");
+	});
+
+	it("fails the build by default when every CDN is unreachable", async () => {
+		await writeFile(entry, 'import { x } from "offline";\nconsole.log(x);');
+		const fetchImpl = async () => {
+			throw new Error("ECONNREFUSED");
+		};
+
+		const error = await rollup({
+			input: entry,
+			plugins: [
+				skypackCdn({ fetchImpl, priority: ["skypack", (key) => `https://mirror.test/${key}`] }),
+			],
+		}).catch((cause: unknown) => cause);
+
+		const { message } = error as Error;
+		expect(message).toContain(
+			"Failed to fetch offline from https://cdn.skypack.dev/offline: ECONNREFUSED",
+		);
+		expect(message).toContain(
+			"Failed to fetch offline from https://mirror.test/offline: ECONNREFUSED",
+		);
+	});
+
+	it("fails the build when every CDN times out", async () => {
+		await writeFile(entry, 'import { x } from "slow";\nconsole.log(x);');
+		const fetchImpl = async () => new Promise<never>(() => {});
+
+		const error = await rollup({
+			input: entry,
+			plugins: [skypackCdn({ fetchImpl, priority: ["skypack"], timeout: 20 })],
+		}).catch((cause: unknown) => cause);
+
+		expect((error as Error).message).toContain(
+			"Failed to fetch slow from https://cdn.skypack.dev/slow",
+		);
+		expect((error as Error).message).toContain("timed out after 20ms");
 	});
 
 	it("fails the build when a custom priority function returns a relative URL", async () => {

@@ -317,7 +317,7 @@ export async function resolveDependency(
 	}
 
 	const detail = formatAttempts(name, attempts);
-	if (sawHttpError) {
+	if (sawHttpError || options.onNetworkFailure !== "external") {
 		const error = new Error(detail);
 		// tsconfig targets ES2020, which lacks the ErrorOptions constructor overload.
 		if (lastError !== undefined) Object.assign(error, { cause: lastError });

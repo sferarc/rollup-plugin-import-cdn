@@ -218,6 +218,7 @@ describe("importCdn", () => {
 			const warn = vi.spyOn(console, "warn");
 			const plugin = importCdn({
 				fetchImpl: createMockFetch({}),
+				onNetworkFailure: "external",
 			});
 
 			const { resolveId, logs } = hooks(plugin);
@@ -232,9 +233,28 @@ describe("importCdn", () => {
 			expect(warn).not.toHaveBeenCalled();
 		});
 
+		it("should reject when every CDN fails with a network error by default", async () => {
+			const { resolveId } = hooks(importCdn({ fetchImpl: createMockFetch({}) }));
+
+			await expect(resolveId("nonexistent")).rejects.toThrow(
+				"Failed to fetch nonexistent from https://esm.sh/nonexistent",
+			);
+		});
+
+		it.each(["warn", "", null, 1, true])("rejects onNetworkFailure %s", (value) => {
+			expect(() =>
+				importCdn({
+					fetchImpl: createMockFetch({}),
+					// @ts-expect-error - checking runtime validation of untyped input
+					onNetworkFailure: value,
+				}),
+			).toThrow("The onNetworkFailure option must be");
+		});
+
 		it("should drop debug messages on a Rollup without this.debug", async () => {
 			const plugin = importCdn({
 				fetchImpl: createMockFetch({}),
+				onNetworkFailure: "external",
 			});
 
 			const { resolveId, logs } = hooks(plugin, fakeContext({ withDebug: false }));

@@ -242,6 +242,7 @@ describe("Integration: Error handling", () => {
 			fetchImpl: async () => {
 				throw new Error("Network error");
 			},
+			onNetworkFailure: "external",
 		});
 
 		const { resolveId, logs } = hooks(plugin);
