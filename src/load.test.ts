@@ -714,10 +714,26 @@ describe("resolveDependency", () => {
 		expect(logger.warn).not.toHaveBeenCalled();
 	});
 
-	it("should return null when all CDNs fail", async () => {
+	it("should throw when all CDNs fail with a network error", async () => {
 		const logger = spyLogger();
 		const options: PluginOptions = {
 			fetchImpl: createMockFetch({}),
+		};
+
+		const error = await resolveDependency("nonexistent", options, logger).catch((e: unknown) => e);
+
+		expect((error as Error).message).toBe(
+			"[rollup-plugin-import-cdn] Failed to fetch nonexistent from https://esm.sh/nonexistent: Not found: https://esm.sh/nonexistent",
+		);
+		expect((error as { cause?: unknown }).cause).toBeInstanceOf(Error);
+		expect(logger.warn).not.toHaveBeenCalled();
+	});
+
+	it("should return null and warn when all CDNs fail with a network error and onNetworkFailure is external", async () => {
+		const logger = spyLogger();
+		const options: PluginOptions = {
+			fetchImpl: createMockFetch({}),
+			onNetworkFailure: "external",
 		};
 
 		const result = await resolveDependency("nonexistent", options, logger);
@@ -729,7 +745,27 @@ describe("resolveDependency", () => {
 		);
 	});
 
-	it("should warn with every URL and the underlying cause when all CDNs are unreachable", async () => {
+	it("should throw with every URL and the underlying cause when all CDNs are unreachable", async () => {
+		const options: PluginOptions = {
+			fetchImpl: async (url) => {
+				throw Object.assign(new TypeError("fetch failed"), {
+					cause: new Error(`getaddrinfo ENOTFOUND ${new URL(url).host}`),
+				});
+			},
+			priority: [(key) => `https://a.test/${key}`, (key) => `https://b.test/${key}`],
+		};
+
+		const error = await resolveDependency("pkg", options).catch((e: unknown) => e);
+
+		expect((error as Error).message).toBe(
+			[
+				"[rollup-plugin-import-cdn] Failed to fetch pkg from https://a.test/pkg: fetch failed (getaddrinfo ENOTFOUND a.test)",
+				"[rollup-plugin-import-cdn] Failed to fetch pkg from https://b.test/pkg: fetch failed (getaddrinfo ENOTFOUND b.test)",
+			].join("\n"),
+		);
+	});
+
+	it("should warn with every URL and the underlying cause when onNetworkFailure is external", async () => {
 		const logger = spyLogger();
 		const options: PluginOptions = {
 			fetchImpl: async (url) => {
@@ -737,6 +773,7 @@ describe("resolveDependency", () => {
 					cause: new Error(`getaddrinfo ENOTFOUND ${new URL(url).host}`),
 				});
 			},
+			onNetworkFailure: "external",
 			priority: [(key) => `https://a.test/${key}`, (key) => `https://b.test/${key}`],
 		};
 

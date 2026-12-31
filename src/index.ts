@@ -61,6 +61,7 @@ function validateOptions({
 	priority,
 	cache,
 	integrity,
+	onNetworkFailure,
 	timeout,
 	versions,
 }: ImportCdnOptions) {
@@ -127,6 +128,15 @@ function validateOptions({
 				);
 			}
 		}
+	}
+	if (
+		onNetworkFailure !== undefined &&
+		onNetworkFailure !== "fail" &&
+		onNetworkFailure !== "external"
+	) {
+		throw new Error(
+			`[rollup-plugin-import-cdn] The onNetworkFailure option must be "fail" or "external", got ${describeValue(onNetworkFailure)}.`,
+		);
 	}
 	if (
 		timeout !== undefined &&
