@@ -3,7 +3,13 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadHook, resolveDependency, rewriteImports } from "./load";
+import {
+	fetchWithRetries,
+	loadHook,
+	resolveDependency,
+	retryAfterMs,
+	rewriteImports,
+} from "./load";
 import type { FetchImpl, PluginOptions } from "./types";
 
 const spyLogger = () => ({
@@ -1715,5 +1721,155 @@ describe("resolveDependency integrity", () => {
 			);
 			expect(calls).toEqual([pinned]);
 		});
+	});
+});
+
+describe("fetchWithRetries", () => {
+	const url = "https://esm.sh/flaky";
+	const policy = { attempts: 2, delayMs: 500 };
+	type Response = Awaited<ReturnType<FetchImpl>>;
+	const ok: Response = { ok: true, status: 200, url, text: async () => "export const x = 1;" };
+	const status = (code: number, retryAfter?: string): Response => ({
+		ok: false,
+		status: code,
+		url,
+		headers: { get: (name) => (name === "retry-after" ? (retryAfter ?? null) : null) },
+		text: async () => "",
+	});
+
+	beforeEach(() => {
+		vi.useFakeTimers({ now: Date.parse("2027-01-01T00:00:00Z") });
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("retries a network error with exponential backoff until a request succeeds", async () => {
+		const request = vi
+			.fn<() => Promise<Response>>()
+			.mockRejectedValueOnce(new Error("ECONNRESET"))
+			.mockRejectedValueOnce(new Error("ECONNRESET"))
+			.mockResolvedValue(ok);
+		const logger = spyLogger();
+
+		const pending = fetchWithRetries(url, request, policy, 30_000, logger);
+		await vi.advanceTimersByTimeAsync(499);
+		expect(request).toHaveBeenCalledTimes(1);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(request).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(999);
+		expect(request).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(1);
+
+		expect(await pending).toBe(ok);
+		expect(request).toHaveBeenCalledTimes(3);
+		expect(logger.debug.mock.calls.map(([message]) => message)).toEqual([
+			`Retrying ${url} in 500ms after ECONNRESET (retry 1 of 2)`,
+			`Retrying ${url} in 1000ms after ECONNRESET (retry 2 of 2)`,
+		]);
+	});
+
+	it.each([408, 429, 500, 503])("retries an HTTP %i response", async (code) => {
+		const request = vi
+			.fn<() => Promise<Response>>()
+			.mockResolvedValueOnce(status(code))
+			.mockResolvedValue(ok);
+
+		const pending = fetchWithRetries(url, request, policy, 30_000);
+		await vi.runAllTimersAsync();
+
+		expect(await pending).toBe(ok);
+		expect(request).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([404, 403, 400])("returns an HTTP %i response without retrying", async (code) => {
+		const response = status(code);
+		const request = vi.fn<() => Promise<Response>>().mockResolvedValue(response);
+
+		expect(await fetchWithRetries(url, request, policy, 30_000)).toBe(response);
+		expect(request).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		["seconds", "3"],
+		["an HTTP date", "Fri, 01 Jan 2027 00:00:03 GMT"],
+	])("waits for a Retry-After header in %s", async (_, retryAfter) => {
+		const request = vi
+			.fn<() => Promise<Response>>()
+			.mockResolvedValueOnce(status(429, retryAfter))
+			.mockResolvedValue(ok);
+
+		const pending = fetchWithRetries(url, request, policy, 30_000);
+		await vi.advanceTimersByTimeAsync(2999);
+		expect(request).toHaveBeenCalledTimes(1);
+		await vi.advanceTimersByTimeAsync(1);
+
+		expect(await pending).toBe(ok);
+		expect(request).toHaveBeenCalledTimes(2);
+	});
+
+	it("does not wait for a Retry-After longer than the timeout", async () => {
+		const response = status(503, "60");
+		const request = vi.fn<() => Promise<Response>>().mockResolvedValue(response);
+
+		expect(await fetchWithRetries(url, request, policy, 30_000)).toBe(response);
+		expect(request).toHaveBeenCalledTimes(1);
+	});
+
+	it("stops after the last attempt and names the attempts in the build error", async () => {
+		const request = vi.fn<() => Promise<Response>>().mockResolvedValue(status(503));
+		const options: PluginOptions = {
+			fetchImpl: (target) => fetchWithRetries(target, request, policy, 30_000),
+			priority: [() => url],
+		};
+
+		const pending = expect(resolveDependency("flaky", options)).rejects.toThrow(
+			`Failed to fetch flaky from ${url}: HTTP 503 after 3 attempts`,
+		);
+		await vi.runAllTimersAsync();
+		await pending;
+		expect(request).toHaveBeenCalledTimes(3);
+	});
+
+	it("rethrows the last network error with its attempts in the build error", async () => {
+		const request = vi.fn<() => Promise<Response>>().mockRejectedValue(new Error("offline"));
+		const options: PluginOptions = {
+			fetchImpl: (target) => fetchWithRetries(target, request, { attempts: 1, delayMs: 10 }, 0),
+			priority: [() => url],
+		};
+
+		const pending = expect(resolveDependency("flaky", options)).rejects.toThrow(
+			`Failed to fetch flaky from ${url}: offline after 2 attempts`,
+		);
+		await vi.runAllTimersAsync();
+		await pending;
+		expect(request).toHaveBeenCalledTimes(2);
+	});
+
+	it("makes one request when attempts is 0", async () => {
+		const request = vi.fn<() => Promise<Response>>().mockRejectedValue(new Error("offline"));
+
+		await expect(
+			fetchWithRetries(url, request, { attempts: 0, delayMs: 500 }, 30_000),
+		).rejects.toThrow("offline");
+		expect(request).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("retryAfterMs", () => {
+	const now = Date.parse("2027-01-01T00:00:00Z");
+
+	it.each([
+		["120", 120_000],
+		[" 0 ", 0],
+		["Fri, 01 Jan 2027 00:00:05 GMT", 5000],
+		["Thu, 31 Dec 2026 23:59:00 GMT", 0],
+		[null, undefined],
+		["", undefined],
+		["soon", undefined],
+		["-1", undefined],
+		["1.5", undefined],
+	])("reads %j as %j", (value, expected) => {
+		expect(retryAfterMs(value, now)).toBe(expected);
 	});
 });

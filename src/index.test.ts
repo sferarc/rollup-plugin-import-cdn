@@ -157,6 +157,30 @@ describe("importCdn", () => {
 				"[rollup-plugin-import-cdn] The fetchImpl option must be a function (url, init) => Promise<Response>.",
 			);
 		});
+
+		it.each([
+			["a negative count", -1],
+			["a fraction", 1.5],
+			["NaN", Number.NaN],
+			["a string", "2"],
+			["an array", [2]],
+			["null", null],
+			["an object without attempts", { delayMs: 100 }],
+			["a negative delay", { attempts: 1, delayMs: -1 }],
+			["a delay setTimeout cannot hold", { attempts: 1, delayMs: 2 ** 31 }],
+			["a string delay", { attempts: 1, delayMs: "100" }],
+		])("rejects %s for retries", (_, retries) => {
+			expect(() =>
+				importCdn({ fetchImpl: createMockFetch({}), retries: retries as never }),
+			).toThrow("[rollup-plugin-import-cdn] The retries option must be a non-negative integer");
+		});
+
+		it.each([0, 3, { attempts: 1 }, { attempts: 4, delayMs: 0 }])(
+			"accepts %j for retries",
+			(retries) => {
+				expect(() => importCdn({ fetchImpl: createMockFetch({}), retries })).not.toThrow();
+			},
+		);
 	});
 
 	it("should use global fetch when available", () => {
@@ -219,6 +243,7 @@ describe("importCdn", () => {
 			const plugin = importCdn({
 				fetchImpl: createMockFetch({}),
 				onNetworkFailure: "external",
+				retries: 0,
 			});
 
 			const { resolveId, logs } = hooks(plugin);
@@ -234,7 +259,7 @@ describe("importCdn", () => {
 		});
 
 		it("should reject when every CDN fails with a network error by default", async () => {
-			const { resolveId } = hooks(importCdn({ fetchImpl: createMockFetch({}) }));
+			const { resolveId } = hooks(importCdn({ fetchImpl: createMockFetch({}), retries: 0 }));
 
 			await expect(resolveId("nonexistent")).rejects.toThrow(
 				"Failed to fetch nonexistent from https://esm.sh/nonexistent",
@@ -255,6 +280,7 @@ describe("importCdn", () => {
 			const plugin = importCdn({
 				fetchImpl: createMockFetch({}),
 				onNetworkFailure: "external",
+				retries: 0,
 			});
 
 			const { resolveId, logs } = hooks(plugin, fakeContext({ withDebug: false }));
@@ -395,6 +421,80 @@ describe("importCdn", () => {
 		});
 	});
 
+	describe("retries", () => {
+		const url = "https://esm.sh/flaky";
+		const unavailable = { ok: false, status: 503, url, text: async () => "" };
+		const served = { ok: true, status: 200, url, text: async () => "export const flaky = 1;" };
+
+		it("retries a 503 once for resolveId and load together, with a 500ms first delay", async () => {
+			vi.useFakeTimers();
+			try {
+				const fetchImpl = vi
+					.fn<FetchImpl>()
+					.mockResolvedValueOnce(unavailable)
+					.mockResolvedValue(served);
+				const { resolveId, load, logs } = hooks(importCdn({ fetchImpl }));
+
+				const resolved = resolveId("flaky");
+				await vi.advanceTimersByTimeAsync(499);
+				expect(fetchImpl).toHaveBeenCalledTimes(1);
+				await vi.advanceTimersByTimeAsync(1);
+
+				expect(await resolved).toBe("flaky");
+				expect(await load("flaky")).toBe("export const flaky = 1;");
+				expect(fetchImpl).toHaveBeenCalledTimes(2);
+				expect(logs.debug).toEqual([`Retrying ${url} in 500ms after HTTP 503 (retry 1 of 2)`]);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("waits for a Retry-After header, read case-insensitively from Headers", async () => {
+			vi.useFakeTimers();
+			try {
+				const fetchImpl = vi
+					.fn<FetchImpl>()
+					.mockResolvedValueOnce({
+						...unavailable,
+						status: 429,
+						headers: new Headers({ "Retry-After": "2" }),
+					})
+					.mockResolvedValue(served);
+				const { resolveId } = hooks(importCdn({ fetchImpl }));
+
+				const resolved = resolveId("flaky");
+				await vi.advanceTimersByTimeAsync(1999);
+				expect(fetchImpl).toHaveBeenCalledTimes(1);
+				await vi.advanceTimersByTimeAsync(1);
+
+				expect(await resolved).toBe("flaky");
+				expect(fetchImpl).toHaveBeenCalledTimes(2);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("fails with the attempts made once retries run out", async () => {
+			const fetchImpl = vi.fn<FetchImpl>().mockResolvedValue(unavailable);
+			const { resolveId } = hooks(importCdn({ fetchImpl, retries: { attempts: 1, delayMs: 1 } }));
+
+			await expect(resolveId("flaky")).rejects.toThrow(
+				`Failed to fetch flaky from ${url}: HTTP 503 after 2 attempts`,
+			);
+			expect(fetchImpl).toHaveBeenCalledTimes(2);
+		});
+
+		it("does not retry a 404", async () => {
+			const fetchImpl = vi.fn<FetchImpl>().mockResolvedValue({ ...unavailable, status: 404 });
+			const { resolveId } = hooks(importCdn({ fetchImpl }));
+
+			await expect(resolveId("flaky")).rejects.toThrow(
+				`Failed to fetch flaky from ${url}: HTTP 404\n`.trimEnd(),
+			);
+			expect(fetchImpl).toHaveBeenCalledTimes(1);
+		});
+	});
+
 	describe("request timeout", () => {
 		const hangingUrl = "https://hang.example/slow";
 		const workingUrl = "https://ok.example/slow";
@@ -411,7 +511,9 @@ describe("importCdn", () => {
 
 		it("fails over to the next CDN when a request hangs", async () => {
 			const fetchImpl = hangingFirst();
-			const { resolveId, load } = hooks(importCdn({ fetchImpl, priority, timeout: 20 }));
+			const { resolveId, load } = hooks(
+				importCdn({ fetchImpl, priority, retries: 0, timeout: 20 }),
+			);
 
 			const started = Date.now();
 			expect(await resolveId("slow")).toBe("slow");
@@ -424,7 +526,7 @@ describe("importCdn", () => {
 			const fetchImpl = hangingFirst((init) => {
 				signal = init?.signal;
 			});
-			const { resolveId } = hooks(importCdn({ fetchImpl, priority, timeout: 20 }));
+			const { resolveId } = hooks(importCdn({ fetchImpl, priority, retries: 0, timeout: 20 }));
 
 			await resolveId("slow");
 
@@ -438,7 +540,9 @@ describe("importCdn", () => {
 					? { ok: true, url, text: () => new Promise<string>(() => {}) }
 					: { ok: true, url, text: async () => "export const slow = 1;" },
 			);
-			const { resolveId, load } = hooks(importCdn({ fetchImpl, priority, timeout: 20 }));
+			const { resolveId, load } = hooks(
+				importCdn({ fetchImpl, priority, retries: 0, timeout: 20 }),
+			);
 
 			expect(await resolveId("slow")).toBe("slow");
 			expect(await load("slow")).toBe("export const slow = 1;");
@@ -448,7 +552,7 @@ describe("importCdn", () => {
 			vi.useFakeTimers();
 			try {
 				const fetchImpl = hangingFirst();
-				const { resolveId } = hooks(importCdn({ fetchImpl, priority }));
+				const { resolveId } = hooks(importCdn({ fetchImpl, priority, retries: 0 }));
 
 				const result = resolveId("slow");
 				await vi.advanceTimersByTimeAsync(29_999);

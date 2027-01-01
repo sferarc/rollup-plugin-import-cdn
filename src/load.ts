@@ -7,7 +7,7 @@ import path from "node:path";
 // replaced with the whole module source.
 import { init, parse } from "es-module-lexer/minimal";
 import { hasIntegrity, integrityOf, verifyIntegrity } from "./integrity";
-import type { AvailableCDNs, Dependency, PluginOptions } from "./types";
+import type { AvailableCDNs, Dependency, PluginOptions, RetryOptions } from "./types";
 
 // The plugin wires these to Rollup's `this.warn` and `this.debug`; omitted, messages are dropped.
 export interface Logger {
@@ -194,6 +194,85 @@ function describeError(error: unknown): string {
 	return error.message;
 }
 
+// Statuses a CDN may answer differently on the next request; a 404 stays kept.
+export const isTransientStatus = (status: number) =>
+	status === 408 || status === 429 || status >= 500;
+
+const DEFAULT_RETRIES = { attempts: 2, delayMs: 500 };
+// Node runs a setTimeout longer than this after 1ms, which would time out every request.
+export const MAX_TIMER_MS = 2 ** 31 - 1;
+// With `timeout` disabled, a longer `Retry-After` still moves on rather than stalling the build.
+const MAX_RETRY_AFTER_MS = 30_000;
+
+// The response or error `fetchWithRetries` settled with, mapped to the requests it took.
+const requestCounts = new WeakMap<object, number>();
+
+const requestsMade = (value: unknown) =>
+	(typeof value === "object" && value !== null && requestCounts.get(value)) || 1;
+
+const afterRequests = (reason: string, value: unknown) => {
+	const requests = requestsMade(value);
+	return requests > 1 ? `${reason} after ${requests} attempts` : reason;
+};
+
+// Delta seconds or an HTTP date, per RFC 9110; undefined when absent or unreadable.
+export function retryAfterMs(value: string | null | undefined, now = Date.now()) {
+	const trimmed = value?.trim();
+	if (!trimmed) return;
+	if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000;
+	// Every HTTP date format names the month, which keeps Date.parse from reading "1.5" as a date.
+	if (!/[a-z]/i.test(trimmed)) return;
+	const date = Date.parse(trimmed);
+	return Number.isNaN(date) ? undefined : Math.max(0, date - now);
+}
+
+export function retryPolicy(retries: PluginOptions["retries"]): Required<RetryOptions> {
+	if (retries === undefined) return DEFAULT_RETRIES;
+	if (typeof retries === "number") return { ...DEFAULT_RETRIES, attempts: retries };
+	return { ...DEFAULT_RETRIES, ...retries };
+}
+
+// Each call to `request` is one attempt with its own timeout; a 404 or an OK response is returned at once.
+export async function fetchWithRetries<
+	T extends { status?: number; headers?: { get(name: string): string | null } },
+>(
+	url: string,
+	request: () => Promise<T>,
+	{ attempts, delayMs }: Required<RetryOptions>,
+	timeout: number,
+	logger: Logger = silent,
+): Promise<T> {
+	for (let retry = 0; ; retry++) {
+		let wait = Math.min(delayMs * 2 ** retry, MAX_TIMER_MS);
+		let reason: string;
+		try {
+			const response = await request();
+			const status = response.status ?? 0;
+			const retryAfter = retryAfterMs(response.headers?.get("retry-after"));
+			if (
+				retry >= attempts ||
+				!isTransientStatus(status) ||
+				(retryAfter !== undefined && retryAfter > (timeout || MAX_RETRY_AFTER_MS))
+			) {
+				requestCounts.set(response, retry + 1);
+				return response;
+			}
+			if (retryAfter !== undefined) wait = retryAfter;
+			reason = `HTTP ${status}`;
+		} catch (error) {
+			if (retry >= attempts) {
+				if (typeof error === "object" && error !== null) requestCounts.set(error, retry + 1);
+				throw error;
+			}
+			reason = describeError(error);
+		}
+		logger.debug(
+			`Retrying ${url} in ${wait}ms after ${reason} (retry ${retry + 1} of ${attempts})`,
+		);
+		await new Promise((resolve) => setTimeout(resolve, wait));
+	}
+}
+
 function formatAttempts(name: string, attempts: { url: string; reason: string }[]): string {
 	return attempts
 		.map(
@@ -265,7 +344,7 @@ export async function resolveDependency(
 			const response = await fetchImpl(cdnUrl);
 			if (!response.ok) {
 				sawHttpError = true;
-				fail(cdnUrl, `HTTP ${response.status ?? "error"}`);
+				fail(cdnUrl, afterRequests(`HTTP ${response.status ?? "error"}`, response));
 				continue;
 			}
 			if (isSkypackError(response.url || cdnUrl)) {
@@ -298,7 +377,7 @@ export async function resolveDependency(
 			fetched = { url: response.url || cdnUrl, main };
 		} catch (error) {
 			lastError = error;
-			fail(cdnUrl, describeError(error));
+			fail(cdnUrl, afterRequests(describeError(error), error));
 			continue;
 		}
 

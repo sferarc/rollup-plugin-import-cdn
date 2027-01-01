@@ -39,7 +39,8 @@ const cdn: Record<string, { url?: string; body: string }> = {
 };
 
 // No cast: a TypeScript Vite config takes the plugin as typed, so typecheck guards it.
-const cdnPlugin = (fetchImpl: FetchImpl): Plugin => importCdn({ fetchImpl, priority: ["skypack"] });
+const cdnPlugin = (fetchImpl: FetchImpl, retries?: number): Plugin =>
+	importCdn({ fetchImpl, priority: ["skypack"], retries });
 
 function mockCdn() {
 	return vi.fn<FetchImpl>(async (url) => {
@@ -305,7 +306,7 @@ describe("Vite dev server", () => {
 	let root: string;
 	let globalFetch: MockInstance<typeof fetch>;
 
-	const devServer = async (main: string, fetchImpl: FetchImpl) => {
+	const devServer = async (main: string, fetchImpl: FetchImpl, retries?: number) => {
 		await writeFile(path.join(root, "main.js"), main);
 		return createServer({
 			root,
@@ -313,7 +314,7 @@ describe("Vite dev server", () => {
 			logLevel: "silent",
 			server: { middlewareMode: true, ws: false },
 			optimizeDeps: { noDiscovery: true },
-			plugins: [cdnPlugin(fetchImpl)],
+			plugins: [cdnPlugin(fetchImpl, retries)],
 		});
 	};
 
@@ -375,7 +376,8 @@ describe("Vite dev server", () => {
 		const cdnFetch = mockCdn();
 		const fetchImpl = vi.fn<FetchImpl>(async (url) => cdnFetch(url));
 		fetchImpl.mockRejectedValueOnce(new Error("ECONNRESET"));
-		const server = await devServer('import { b } from "pkg-b";\nconsole.log(b);', fetchImpl);
+		// With retries the first page load would already succeed.
+		const server = await devServer('import { b } from "pkg-b";\nconsole.log(b);', fetchImpl, 0);
 		try {
 			await expect(server.transformRequest("/main.js")).rejects.toThrow(/pkg-b/);
 
@@ -404,7 +406,7 @@ describe("Vite dev server", () => {
 		const cdnFetch = mockCdn();
 		const fetchImpl = vi.fn<FetchImpl>(async (url) => cdnFetch(url));
 		fetchImpl.mockResolvedValueOnce({ ok: false, status, url: PKG_B, text: async () => "" });
-		const server = await devServer('import { b } from "pkg-b";\nconsole.log(b);', fetchImpl);
+		const server = await devServer('import { b } from "pkg-b";\nconsole.log(b);', fetchImpl, 0);
 		try {
 			await expect(server.transformRequest("/main.js")).rejects.toThrow(`HTTP ${status}`);
 

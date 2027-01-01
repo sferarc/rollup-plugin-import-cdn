@@ -140,6 +140,7 @@ export const styled = (tag) => (styles) => {
 		const plugin = importCdn({
 			fetchImpl: createMockCdn(cdnModules),
 			priority: ["skypack", (key) => `https://esm.sh/${key}`],
+			retries: 0,
 		});
 
 		const { resolveId, load } = hooks(plugin);
@@ -246,11 +247,19 @@ describe("Integration: Error handling", () => {
 		});
 
 		const { resolveId, logs } = hooks(plugin);
-		const result = await resolveId("failing-package");
+		vi.useFakeTimers();
+		try {
+			const pending = resolveId("failing-package");
+			await vi.runAllTimersAsync();
+			expect(await pending).toBeUndefined();
+		} finally {
+			vi.useRealTimers();
+		}
 
-		expect(result).toBeUndefined();
 		expect(logs.debug).toEqual([
-			"Failed to fetch failing-package from https://esm.sh/failing-package: Network error",
+			"Retrying https://esm.sh/failing-package in 500ms after Network error (retry 1 of 2)",
+			"Retrying https://esm.sh/failing-package in 1000ms after Network error (retry 2 of 2)",
+			"Failed to fetch failing-package from https://esm.sh/failing-package: Network error after 3 attempts",
 		]);
 		expect(logs.warn[0]).toMatch(/^Could not resolve dependency failing-package\n/);
 	});
