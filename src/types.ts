@@ -14,6 +14,8 @@ export type FetchImpl = (
 ) => Promise<{
 	ok: boolean;
 	status?: number;
+	/** Read for `Retry-After` on a retried status; the global `fetch` provides it. */
+	headers?: { get(name: string): string | null };
 	text(): Promise<string>;
 	url: string;
 }>;
@@ -29,10 +31,17 @@ export interface PluginOptions {
 	onNetworkFailure?: "fail" | "external";
 	/** CDNs tried in order until one succeeds, default `["esm.sh"]`; a function gets the specifier and its `versions` entry, and returns `undefined` to skip it. */
 	priority?: Array<AvailableCDNs | ((key: string, version?: string) => string | undefined)>;
+	/** Retries of a 408, 429 or 5xx response or a network error before the next CDN is tried: a count, or `{ attempts, delayMs }` for the first delay, which doubles each retry; default `{ attempts: 2, delayMs: 500 }`, `0` disables. */
+	retries?: number | RetryOptions;
 	/** Milliseconds each request, body included, may take before it fails and the next CDN is tried; default 30000, `0` disables. */
 	timeout?: number;
 	/** Versions keyed by exact specifier, falling back to the package name for subpath imports unless the specifier carries its own version. */
 	versions?: Record<string, string>;
+}
+
+export interface RetryOptions {
+	attempts: number;
+	delayMs?: number;
 }
 
 export interface Dependency {

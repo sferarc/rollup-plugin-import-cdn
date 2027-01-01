@@ -496,7 +496,9 @@ describe("Rollup build", () => {
 			onwarn: (warning) => {
 				warnings.push(warning);
 			},
-			plugins: [skypackCdn({ ...options, fetchImpl: offline, onNetworkFailure: "external" })],
+			plugins: [
+				skypackCdn({ ...options, fetchImpl: offline, onNetworkFailure: "external", retries: 0 }),
+			],
 		});
 		await bundle.close();
 
@@ -766,6 +768,7 @@ describe("Rollup build", () => {
 					},
 					onNetworkFailure: "external",
 					priority: ["skypack", (key) => `https://mirror.test/${key}`],
+					retries: { attempts: 1, delayMs: 1 },
 				}),
 			],
 		});
@@ -775,10 +778,14 @@ describe("Rollup build", () => {
 		const debug = fromPlugin.filter(({ level }) => level === "debug").map(({ log }) => log.message);
 		expect(debug).toEqual([
 			expect.stringContaining(
-				"Failed to fetch offline from https://cdn.skypack.dev/offline: ECONNREFUSED",
+				"Retrying https://cdn.skypack.dev/offline in 1ms after ECONNREFUSED (retry 1 of 1)",
 			),
 			expect.stringContaining(
-				"Failed to fetch offline from https://mirror.test/offline: ECONNREFUSED",
+				"Failed to fetch offline from https://cdn.skypack.dev/offline: ECONNREFUSED after 2 attempts",
+			),
+			expect.stringContaining("Retrying https://mirror.test/offline in 1ms after ECONNREFUSED"),
+			expect.stringContaining(
+				"Failed to fetch offline from https://mirror.test/offline: ECONNREFUSED after 2 attempts",
 			),
 		]);
 		const warnings = fromPlugin.filter(({ level }) => level === "warn");
@@ -796,7 +803,11 @@ describe("Rollup build", () => {
 		const error = await rollup({
 			input: entry,
 			plugins: [
-				skypackCdn({ fetchImpl, priority: ["skypack", (key) => `https://mirror.test/${key}`] }),
+				skypackCdn({
+					fetchImpl,
+					priority: ["skypack", (key) => `https://mirror.test/${key}`],
+					retries: 0,
+				}),
 			],
 		}).catch((cause: unknown) => cause);
 
@@ -815,7 +826,7 @@ describe("Rollup build", () => {
 
 		const error = await rollup({
 			input: entry,
-			plugins: [skypackCdn({ fetchImpl, priority: ["skypack"], timeout: 20 })],
+			plugins: [skypackCdn({ fetchImpl, priority: ["skypack"], retries: 0, timeout: 20 })],
 		}).catch((cause: unknown) => cause);
 
 		expect((error as Error).message).toContain(

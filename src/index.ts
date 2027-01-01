@@ -3,18 +3,22 @@ import { builtinModules } from "node:module";
 import path from "node:path";
 import { parseIntegrity } from "./integrity";
 import {
+	fetchWithRetries,
 	isHtmlPage,
 	isRelativeReference,
+	isTransientStatus,
 	type Logger,
+	MAX_TIMER_MS,
 	resolveDependency,
+	retryPolicy,
 	rewriteImports,
 } from "./load";
-import { availableCDNs, type FetchImpl, type PluginOptions } from "./types";
+import { availableCDNs, type FetchImpl, type PluginOptions, type RetryOptions } from "./types";
 
 type ImportCdnOptions = Omit<PluginOptions, "fetchImpl"> &
 	Partial<Pick<PluginOptions, "fetchImpl">>;
 
-type FetchedResponse = Omit<Awaited<ReturnType<FetchImpl>>, "text"> & { body: string };
+type FetchedResponse = Awaited<ReturnType<FetchImpl>> & { body: string };
 
 const builtins = new Set(builtinModules);
 
@@ -46,8 +50,6 @@ const isKnownCdn = (value: unknown) =>
 	typeof value === "string" && (availableCDNs as readonly string[]).includes(value);
 
 const DEFAULT_TIMEOUT_MS = 30_000;
-// Node runs a setTimeout longer than this after 1ms, which would time out every request.
-const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
 const describeValue = (value: unknown) => {
 	if (typeof value === "string") return JSON.stringify(value);
@@ -56,12 +58,26 @@ const describeValue = (value: unknown) => {
 	return typeof value === "function" ? "a function" : String(value);
 };
 
+const isAttemptCount = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0;
+
+const isRetries = (value: unknown) => {
+	if (isAttemptCount(value)) return true;
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const { attempts, delayMs } = value as Partial<RetryOptions>;
+	return (
+		isAttemptCount(attempts) &&
+		(delayMs === undefined ||
+			(typeof delayMs === "number" && delayMs >= 0 && delayMs <= MAX_TIMER_MS))
+	);
+};
+
 function validateOptions({
 	fetchImpl,
 	priority,
 	cache,
 	integrity,
 	onNetworkFailure,
+	retries,
 	timeout,
 	versions,
 }: ImportCdnOptions) {
@@ -138,15 +154,20 @@ function validateOptions({
 			`[rollup-plugin-import-cdn] The onNetworkFailure option must be "fail" or "external", got ${describeValue(onNetworkFailure)}.`,
 		);
 	}
+	if (retries !== undefined && !isRetries(retries)) {
+		throw new Error(
+			`[rollup-plugin-import-cdn] The retries option must be a non-negative integer or { attempts, delayMs } with a non-negative integer attempts and delayMs in milliseconds no greater than ${MAX_TIMER_MS}.`,
+		);
+	}
 	if (
 		timeout !== undefined &&
 		(typeof timeout !== "number" ||
 			!Number.isFinite(timeout) ||
 			timeout < 0 ||
-			timeout > MAX_TIMEOUT_MS)
+			timeout > MAX_TIMER_MS)
 	) {
 		throw new Error(
-			`[rollup-plugin-import-cdn] The timeout option must be a non-negative number of milliseconds no greater than ${MAX_TIMEOUT_MS} (0 disables it).`,
+			`[rollup-plugin-import-cdn] The timeout option must be a non-negative number of milliseconds no greater than ${MAX_TIMER_MS} (0 disables it).`,
 		);
 	}
 }
@@ -184,9 +205,6 @@ function contextLogger(context: HookContext): Logger {
 		},
 	};
 }
-
-// Statuses a CDN may answer differently on the next request; a 404 stays kept.
-const isTransientStatus = (status: number) => status === 408 || status === 429 || status >= 500;
 
 // Only members Rollup's and Vite 8's (Rolldown) contexts share, so both Plugin types accept the plugin.
 interface HookContext {
@@ -242,6 +260,7 @@ export function importCdn(pluginOptions: ImportCdnOptions = {}): ImportCdnPlugin
 	}
 
 	const timeout = pluginOptions.timeout ?? DEFAULT_TIMEOUT_MS;
+	const retries = retryPolicy(pluginOptions.retries);
 
 	// Set by the Vite-only `configResolved` hook; Rollup never calls it.
 	let isVite = false;
@@ -250,37 +269,45 @@ export function importCdn(pluginOptions: ImportCdnOptions = {}): ImportCdnPlugin
 	let isRolldown = false;
 
 	// resolveId and load both resolve the same id, so each URL is fetched once per build.
-	// A failure, timeouts included, is kept too, so a hanging CDN costs one timeout per URL.
+	// A failure, timeouts included, is kept too once its retries ran out, so a hanging CDN costs one timeout per attempt.
 	const responses = new Map<string, Promise<FetchedResponse>>();
 	// A pinned URL's code never changes, so a watch rebuild reuses a response a build accepted.
 	const reusable = new Set<string>();
 
-	const fetchImpl: FetchImpl = async (url) => {
-		let pending = responses.get(url);
-		if (!pending) {
-			pending = withTimeout(url, timeout, async (signal) => {
-				const response = await (signal ? baseFetch(url, { signal }) : baseFetch(url));
-				return {
-					ok: response.ok,
-					status: response.status,
-					url: response.url,
-					body: response.ok ? await response.text() : "",
+	// Retries run inside the memoised promise, so resolveId and load share them.
+	const fetchFor =
+		(logger: Logger): FetchImpl =>
+		async (url) => {
+			let pending = responses.get(url);
+			if (!pending) {
+				const attempt = () =>
+					withTimeout(url, timeout, async (signal) => {
+						const response = await (signal ? baseFetch(url, { signal }) : baseFetch(url));
+						const body = response.ok ? await response.text() : "";
+						return {
+							ok: response.ok,
+							status: response.status,
+							url: response.url,
+							headers: response.headers,
+							body,
+							text: async () => body,
+						};
+					});
+				pending = fetchWithRetries(url, attempt, retries, timeout, logger);
+				const request = pending;
+				responses.set(url, request);
+				// The dev server runs buildStart once, so a kept failure would last until it restarts.
+				const forget = () => {
+					if (isViteServe && responses.get(url) === request) responses.delete(url);
 				};
-			});
-			const request = pending;
-			responses.set(url, request);
-			// The dev server runs buildStart once, so a kept failure would last until it restarts.
-			const forget = () => {
-				if (isViteServe && responses.get(url) === request) responses.delete(url);
-			};
-			// An HTML page is usually a captive portal, which answers differently once signed in.
-			request.then((response) => {
-				if (isTransientStatus(response.status ?? 0) || isHtmlPage(response.body)) forget();
-			}, forget);
-		}
-		const { body, ...response } = await pending;
-		return { ...response, text: async () => body };
-	};
+				// An HTML page is usually a captive portal, which answers differently once signed in.
+				request.then((response) => {
+					if (isTransientStatus(response.status ?? 0) || isHtmlPage(response.body)) forget();
+				}, forget);
+			}
+			// The settled response itself, since resolveDependency looks up its request count by identity.
+			return pending;
+		};
 
 	// Module id to the URL its source was served from, after redirects.
 	const moduleUrls = new Map<string, string>();
@@ -293,7 +320,10 @@ export function importCdn(pluginOptions: ImportCdnOptions = {}): ImportCdnPlugin
 	// resolveId and load both fetch each URL, so an unpinned one is reported once per build.
 	const uncached = new Set<string>();
 
-	const options = { ...pluginOptions, fetchImpl };
+	const optionsFor = (context: HookContext) => ({
+		...pluginOptions,
+		fetchImpl: fetchFor(contextLogger(context)),
+	});
 
 	return {
 		name: "plugin-import-cdn",
@@ -343,7 +373,7 @@ export function importCdn(pluginOptions: ImportCdnOptions = {}): ImportCdnPlugin
 
 			const dependency = await resolveDependency(
 				key,
-				options,
+				optionsFor(this),
 				contextLogger(this),
 				checkedIntegrity,
 				hintedIntegrity,
@@ -363,7 +393,7 @@ export function importCdn(pluginOptions: ImportCdnOptions = {}): ImportCdnPlugin
 			if (isForeignId(key) || (isVite && !moduleUrls.has(key))) return;
 			const dependency = await resolveDependency(
 				key,
-				options,
+				optionsFor(this),
 				contextLogger(this),
 				checkedIntegrity,
 				hintedIntegrity,
